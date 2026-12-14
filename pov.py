@@ -1,3 +1,381 @@
+import glob
+import json 
+import math
+from pathlib import Path
+import cv2
+import imageio
+import numpy as np
+import pandas as pd
+import torch, torch.nn.functional as F
+from diffusers import AutoPipelineForInpainting, LTXImageToVideoPipeline
+from gsplat import rasterization
+from PIL import Image
+from scipy.ndimage import gaussian_filter1d
+from transformers import T5TokenizerFast
+from ultralytics import YOLO
+from fifa_play import pitch_lines
+from vis_col import color_pix
+dev = "cuda"
+OUT = Path("outputs/021")
+OUT.mkdir(parents=True, exist_ok=True)
+torch.manual_seed(0)
+cams = json.load(open("outputs/stage1/021/cameras.json"))
+num_frames = len(cams)
+clip = sorted(glob.glob("data/SoccerNetGS/*/SNGS-021/img1/*.jpg"))
+frames = []
+ok, cam = [], []
+for f in clip[:num_frames]:
+    img = cv2.imread(f)
+    img_rgb = img[..., ::-1].copy()
+    frames.append(img_rgb)
+
+H = frames[0].shape[0]
+W = frames[0].shape[1]
+h2 = H // 2
+w2 = W // 2
+
+for i, c in enumerate(cams):
+    if c["camera"]:
+        ok.append(i)
+for i in range(num_frames):
+    closest_idx = ok[0]
+    min_dist = abs(ok[0] - i)
+    for j in ok[1:]:
+        dist = abs(j - i)
+        if dist < min_dist:
+            min_dist = dist
+            closest_idx = j
+    cam.append(cams[closest_idx]["camera"])
+
+#line 106 issues
+R_list = []
+C_list = []
+K_list = []
+for c in cam:
+    R_list.append(c["rotation_matrix"])
+    C_list.append(c["position_meters"])
+    K_mat = [
+        [c["x_focal_length"], 0, c["principal_point"][0]],
+        [0, c["y_focal_length"], c["principal_point"][1]],
+        [0, 0, 1],
+    ]
+    K_list.append(K_mat)
+
+R = torch.tensor(R_list, device=dev)
+C = torch.tensor(C_list, device=dev)
+K = torch.tensor(K_list, device=dev)
+scale = W / 2 / K[:, 0, 2]
+K[:, :2] *= scale[:, None, None]
+V = torch.eye(4, device=dev).repeat(len(cam), 1, 1)
+V[:, :3, :3] = R
+t = -(R @ C[..., None])[..., 0]
+V[:, :3, 3] = t
+Kh = K.clone()
+Kh[:, :2] /= 2
+
+df = pd.read_csv("outputs/stage1/021/players.csv").dropna(subset=["x_m"])
+frame_to_idx = {}
+for i, c in enumerate(cams):
+    frame_to_idx[c["frame"]] = i
+df["numframe"] = df["frame"].map(frame_to_idx)
+seg = YOLO("yolo11x-seg.pt")
+excl = torch.zeros(num_frames, h2, w2, dtype=torch.bool, device=dev)
+app = {}
+
+for numframe in range(num_frames):
+    frame_bgr = np.ascontiguousarray(frames[numframe][..., ::-1])
+    results = seg.predict(
+        frame_bgr,
+        classes=[0],
+        conf=0.2,
+        imgsz=1280,
+        retina_masks=True,
+        verbose=False,
+    )
+    r = results[0]
+    if r.masks is not None:
+        m = r.masks.data > 0.5
+    else:
+        m = torch.zeros(0, H, W, dtype=torch.bool, device=dev)
+    if len(m) > 0:
+        ex = m.any(dim=0)
+    else:
+        ex = torch.zeros(H, W, dtype=torch.bool, device=dev)
+    img = torch.from_numpy(frames[numframe]).to(dev).float()
+    img = img / 255
+    Kinv = torch.linalg.inv(K[numframe])
+    rows_at_t = df[df["numframe"] == numframe]
+    for d in rows_at_t.itertuples():
+        x0 = max(int(d.box_l), 0)
+        y0 = max(int(d.box_t), 0)
+        x1 = min(int(d.box_l + d.box_w), W)
+        y1 = min(int(d.box_t + d.box_h), H)
+
+        pad_y0 = max(y0 - 4, 0)
+        pad_y1 = y1 + 4
+        pad_x0 = max(x0 - 4, 0)
+        pad_x1 = x1 + 4
+        ex[pad_y0:pad_y1, pad_x0:pad_x1] = True
+
+        if len(m) == 0 or x1 <= x0 or y1 <= y0:
+            continue
+
+        sb = r.boxes.xyxy
+        iw = (sb[:, 2].clamp(max=x1) - sb[:, 0].clamp(min=x0)).clamp(min=0)
+        ih = (sb[:, 3].clamp(max=y1) - sb[:, 1].clamp(min=y0)).clamp(min=0)
+        inter_area = iw * ih
+
+        seg_area = (sb[:, 2] - sb[:, 0]) * (sb[:, 3] - sb[:, 1])
+        box_area = (x1 - x0) * (y1 - y0)
+        union_area = seg_area + box_area - inter_area
+
+        iou = inter_area / union_area
+        if iou.max() < 0.4:
+            continue
+
+        best_idx = iou.argmax()
+        mask_crop = m[best_idx, y0:y1, x0:x1]
+        ys, xs = torch.nonzero(mask_crop, as_tuple=True)
+        if len(xs) < 20:
+            continue
+
+        ys = ys + y0
+        xs = xs + x0
+
+        ones = torch.ones(len(xs), device=dev)
+        pixels_h = torch.stack([xs + 0.5, ys + 0.5, ones])
+        ray_cam = Kinv @ pixels_h
+        ray_world = R[numframe].T @ ray_cam
+        ray = ray_world.T
+
+        B = torch.tensor([d.x_m, d.y_m, 0.0], device=dev)
+        to_B = B - C[numframe]
+        n_xy = F.normalize(to_B[:2], dim=0)
+        n = F.pad(n_xy, (0, 1))
+        s = (to_B @ n) / (ray @ n)
+        X = C[numframe] + s.unsqueeze(-1) * ray - B
+        tangent = torch.stack([-n[1], n[0]])
+        u = X[:, :2] @ tangent
+        v = -X[:, 2]
+        colors = img[ys, xs]
+        pixel_scale = (0.6 * s / K[numframe, 0, 0]).unsqueeze(-1).expand(-1, 3)
+
+        app[d.track_id, numframe] = (u, v, colors, pixel_scale)
+
+    x = ex.float().unsqueeze(0).unsqueeze(0)
+    x = F.max_pool2d(x, kernel_size=15, stride=1, padding=7)
+    x = F.max_pool2d(x, kernel_size=2)
+    excl[numframe] = x[0, 0] > 0
+
+tracks = {}
+for k, g in df.groupby("track_id"):
+    ts = np.arange(g["numframe"].min(), g["numframe"].max() + 1)
+
+    x_interp = np.interp(ts, g["numframe"], g["x_m"])
+    y_interp = np.interp(ts, g["numframe"], g["y_m"])
+    xy_raw = np.stack([x_interp, y_interp], axis=1)
+    xy = gaussian_filter1d(xy_raw, sigma=2, axis=0, mode="nearest")
+    app_frames = []
+    for kk, t in app:
+        if kk == k:
+            app_frames.append(t)
+    app_frames = np.array(sorted(app_frames))
+
+    tracks[k] = (ts, xy, app_frames)
+
+def players_at(t, cam_pos, skip=None):#this willl move the players plane and turn it to face the camera's position. Use this for player
+    #addition per frame
+    all_points = []
+    all_colors = []
+    all_opacities = []
+    all_scales = []
+
+    for track_id, (track_frames, positions_xy, seen_frames) in tracks.items():
+        if track_id == skip:
+            continue
+        if not (track_frames[0] <= t <= track_frames[-1]):
+            continue
+        if len(seen_frames) == 0:
+            continue
+
+        nearest_idx = np.abs(seen_frames - t).argmin()
+        nearest_frame = seen_frames[nearest_idx]
+        if abs(nearest_frame - t) > 12:
+            continue
+
+        horiz_offset, height, colors, scales = app[track_id, nearest_frame]
+        base_xy = positions_xy[t - track_frames[0]]
+        dx, dy = base_xy - cam_pos[:2]
+        dist = max(math.hypot(dx, dy), 1e-6)
+        right_vec = np.array([-dy, dx]) / dist
+
+        world_x = base_xy[0] + horiz_offset * right_vec[0]
+        world_y = base_xy[1] + horiz_offset * right_vec[1]
+        world_z = -height
+        points_3d = torch.stack([world_x, world_y, world_z], dim=1)
+        opacities = torch.ones_like(horiz_offset)
+        all_points.append(points_3d)
+        all_colors.append(colors)
+        all_opacities.append(opacities)
+        all_scales.append(scales)
+    if not all_points:
+        return [
+            torch.zeros(0, 3, device=dev),
+            torch.zeros(0, 3, device=dev),
+            torch.zeros(0, device=dev),
+            torch.zeros(0, 3, device=dev),
+        ]
+    return [
+        torch.cat(all_points),
+        torch.cat(all_colors),
+        torch.cat(all_opacities),
+        torch.cat(all_scales),
+    ]
+bcams = json.load(open("outputs/stage1/021_full/cameras.json"))
+bdf = pd.read_csv("outputs/stage1/021_full/players.csv")
+
+good = []
+for i, c in enumerate(bcams):
+    if not c["camera"]:
+        continue
+    cx, cy, cz = c["camera"]["position_meters"]
+    off_pitch = abs(cx) > 52.5 or abs(cy) > 34
+    sane_height = 3 < -cz < 60
+    near_stadium = math.hypot(cx, cy) < 150
+    if off_pitch and sane_height and near_stadium:
+        good.append(i)
+bg_idx = good[::3]
+
+btgt = []
+bexcl = []
+for i in bg_idx:
+    frame_bgr = cv2.imread(clip[i])
+    r = seg.predict(frame_bgr, classes=[0], conf=0.2, imgsz=1280, retina_masks=True, verbose=False)[0]
+    if r.masks is not None:
+        ex = r.masks.data.any(dim=0)
+    else:
+        ex = torch.zeros(H, W, dtype=torch.bool, device=dev)
+    rows_at_i = bdf[bdf["frame"] == bcams[i]["frame"]]
+    for d in rows_at_i.itertuples():
+        pad_y0 = max(int(d.box_t) - 4, 0)
+        pad_y1 = int(d.box_t + d.box_h) + 4
+        pad_x0 = max(int(d.box_l) - 4, 0)
+        pad_x1 = int(d.box_l + d.box_w) + 4
+        ex[pad_y0:pad_y1, pad_x0:pad_x1] = True
+    x = ex.float().unsqueeze(0).unsqueeze(0)
+    x = F.max_pool2d(x, kernel_size=15, stride=1, padding=7)
+    x = F.max_pool2d(x, kernel_size=2)
+    bexcl.append(x[0, 0] > 0)
+    frame_rgb = frame_bgr[..., ::-1]
+    small = cv2.resize(frame_rgb, (w2, h2), interpolation=cv2.INTER_AREA).copy()
+    btgt.append(torch.from_numpy(small).to(dev))
+
+bR_list = []
+bC_list = []
+bK_list = []
+for i in bg_idx:
+    c = bcams[i]["camera"]
+    bR_list.append(c["rotation_matrix"])
+    bC_list.append(c["position_meters"])
+    bK_mat = [
+        [c["x_focal_length"], 0, c["principal_point"][0]],
+        [0, c["y_focal_length"], c["principal_point"][1]],
+        [0, 0, 1],
+    ]
+    bK_list.append(bK_mat)
+bR = torch.tensor(bR_list, device=dev)
+bC = torch.tensor(bC_list, device=dev)
+bK = torch.tensor(bK_list, device=dev)
+bscale = W / 2 / bK[:, 0, 2]
+bK[:, :2] *= bscale[:, None, None]
+bV = torch.eye(4, device=dev).repeat(len(bg_idx), 1, 1)
+bV[:, :3, :3] = bR
+btrans = -(bR @ bC[..., None])[..., 0]
+bV[:, :3, 3] = btrans
+bKh = bK.clone()
+bKh[:, :2] /= 2
+btgt = torch.stack(btgt)
+bexcl = torch.stack(bexcl)
+bT = len(btgt)
+#grass gen
+g = 0.08
+gx, gy = torch.meshgrid(torch.arange(-57, 57, g, device=dev), torch.arange(-39, 39, g, device=dev), indexing="ij")
+ground = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel(), device=dev)], 1)
+#whiteline_pitch image
+on_line = torch.zeros(len(ground), dtype=torch.bool, device=dev)
+for l in pitch_lines():
+    a0, a1 = torch.from_numpy(l[:-1]).to(dev), torch.from_numpy(l[1:]).to(dev)
+    for i in range(0, len(ground), 2 ** 20):
+        q = ground[i:i + 2 ** 20, None, :2]
+        w = ((q - a0) * (a1 - a0)).sum(-1) / ((a1 - a0) ** 2).sum(-1)
+        on_line[i:i + 2 ** 20] |= ((q - a0 - w.clamp(0, 1)[..., None] * (a1 - a0)).norm(dim=-1) < 0.06).any(1)
+#background
+b = 0.2
+bx, by = torch.meshgrid(torch.arange(-96, 96, b, device=dev), torch.arange(-78, 78, b, device=dev), indexing="ij")
+dist = torch.hypot((bx.abs() - 57).clamp(min=0), (by.abs() - 39).clamp(min=0))
+hgt = 1 + dist * math.tan(math.radians(33))
+keep = (dist > 0) & (hgt < 25)
+bowl = torch.stack([bx[keep], by[keep], -hgt[keep]], 1)
+#goals
+goal = []
+rings = []
+for sx in (-52.5, 52.5):
+    for sy in (-3.66, 3.66):
+        z = torch.arange(0, 2.44, .03, device=dev)
+        goal.append(torch.stack([torch.full_like(z, sx), torch.full_like(z, sy), -z], 1))
+    y = torch.arange(-3.66, 3.66, .03, device=dev)
+    goal.append(torch.stack([torch.full_like(y, sx), y, torch.full_like(y, -2.44)], 1))
+goal = torch.cat(goal)
+#sky
+for e in np.arange(math.radians(2), math.pi / 2, 1.5 / 150):
+    az = torch.linspace(0, 2 * math.pi, max(round(2 * math.pi * 150 * math.cos(e) / 1.5), 1) + 1, device=dev)[:-1]
+    rings.append(torch.stack([150 * math.cos(e) * az.cos(), 150 * math.cos(e) * az.sin(), torch.full_like(az, -150 * math.sin(e))], 1))
+sky = torch.cat(rings)
+means = torch.cat([ground, bowl, sky])
+N = len(means)
+NG = len(ground)
+
+#0 = ground, 1 = bowl, 2 = boards, 3 = sky
+ground_kind = torch.full((NG,), 0.0, device=dev)
+bowl_kind = torch.full((len(bowl),), 1.0, device=dev)
+sky_kind = torch.full((len(sky),), 3.0, device=dev)
+kind = torch.cat([ground_kind, bowl_kind, sky_kind])
+
+non_ground_on_line = torch.zeros(N - NG, dtype=torch.bool, device=dev)
+on_line = torch.cat([on_line, non_ground_on_line])
+
+hide_ground = torch.zeros(NG, dtype=torch.bool, device=dev)
+hide_sky = torch.ones(len(sky), dtype=torch.bool, device=dev)
+hide_bowl = torch.zeros(len(bowl), dtype=torch.bool, device=dev)
+hide = torch.cat([hide_ground, hide_bowl, hide_sky])
+
+col, real, metrics = color_pix(means, kind, on_line, hide, bR, bC, bKh, btgt, bexcl, w2, h2, b)
+col_clamped = col.clamp(0.02, 0.98)
+c_l = torch.logit(col_clamped).requires_grad_()
+
+o_l = torch.full((N,), 3.0, device=dev, requires_grad=True)
+
+ground_scale = torch.tensor([0.6 * g, 0.6 * g, 0.005], device=dev)
+sc0 = torch.full((N, 3), 0.6 * b, device=dev)
+sc0[kind == 0] = ground_scale
+sc0[kind == 2] = 0.06
+sc0[kind == 3] = 1.2
+
+s_l = sc0.log().requires_grad_()
+sky_l = torch.zeros(3, device=dev, requires_grad=True)
+
+num_goal = len(goal)
+gcol = torch.full((num_goal, 3), 0.95, device=dev)
+gop = torch.ones(num_goal, device=dev)
+gsc = torch.full((num_goal, 3), 0.05, device=dev)
+
+opt = torch.optim.Adam([
+    {"params": [c_l], "lr": 0.02},
+    {"params": [o_l], "lr": 0.02},
+    {"params": [s_l], "lr": 0.002},
+    {"params": [sky_l], "lr": 0.01},
+])
+
 def render(V1, K1, w, h, extra=None, unseen=False, broadcast=False):
     if unseen == True:
         c0 = (~real).float()[:, None].expand(-1, 3)  
@@ -68,7 +446,7 @@ with torch.no_grad():
 
 # first-person camera
 aim = []
-for t in range(T):
+for t in range(numframe):
     cam_pos  = C[t]          
     view_dir = R[t, 2]       # direction the camera looks, in world coords
     # walk along the view ray until z = 0 
@@ -272,7 +650,6 @@ def scores(video):
     f1s, recalls, precisions = [], [], []
     for t, frame in enumerate(video):
         h, w = frame.shape[:2]
-        h, w = f.shape[:2]
         rotation, translation = views[t][:3, :3], views[t][:3, 3]
         cam_pts = LP @ rotation.T + translation 
         cam_pts = cam_pts[cam_pts[:, 2] > .5]
@@ -284,7 +661,7 @@ def scores(video):
         expected[uv[in_frame, 1], uv[in_frame, 0]] = 1
         if expected.sum() < 50:
             continue 
-        hsv = cv2.cvtColor(f, cv2.COLOR_RGB2HSV)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_RGB2HSV)
         grass = cv2.inRange(hsv, (30, 40, 30), (90, 255, 255))   
         near_grass = cv2.dilate(grass, np.ones((15, 15), np.uint8)) > 0 
         gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY) 
